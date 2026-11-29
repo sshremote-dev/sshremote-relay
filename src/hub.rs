@@ -504,9 +504,15 @@ fn connection(hub: &Shared, mut s: TcpStream, peer: IpAddr) {
             }
             let at = s.peer_addr().ok().filter(|a| !a.ip().is_loopback());
             let _ = writeln!(s, "{}", at.map_or_else(|| "unknown".to_string(), |a| a.to_string()));
-            let _ = s.set_read_timeout(Some(SEEN_HELD));
+            // At most that long in all, whatever the computer sends meanwhile.
+            let until = Instant::now() + SEEN_HELD;
             let mut b = [0u8; 16];
-            while matches!(s.read(&mut b), Ok(1..)) {}
+            while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
+                let _ = s.set_read_timeout(Some(left));
+                if !matches!(s.read(&mut b), Ok(1..)) {
+                    break;
+                }
+            }
             down_both(&mut lock(hub).held, ip);
             return;
         }
