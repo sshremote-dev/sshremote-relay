@@ -78,6 +78,8 @@ const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// New IDs one address may begin to use a day (each listen for one counts); an ID is kept
 /// only after its agent stayed a minute.
 const NEW_IDS_A_DAY: u32 = 50;
+/// The same for all of an IPv6 /48 together, which holds 65,536 /64s.
+const NEW_IDS_A_DAY_PER_SITE: u32 = 300;
 const SETTLE: Duration = Duration::from_secs(60);
 /// Connections in all, so a flood cannot take the machine's threads; each thread's stack.
 const ALL: usize = 20_000;
@@ -607,7 +609,8 @@ fn listen(hub: &Shared, mut s: TcpStream, id: &str, token: &str, ip: IpAddr, mut
         // that come together cannot all pass the count, nor hold IDs for ever by leaving
         // before a minute); an address past its day's allowance waits.
         let known = h.owners.contains_key(id);
-        if !known && !within(&mut h.new_ids, key(ip), Duration::from_secs(24 * 3600), NEW_IDS_A_DAY) {
+        let day = Duration::from_secs(24 * 3600);
+        if !known && (!within(&mut h.new_ids, key(ip), day, NEW_IDS_A_DAY) || site(ip).is_some_and(|s| !within(&mut h.new_ids, s, day, NEW_IDS_A_DAY_PER_SITE))) {
             drop(h);
             let _ = say(&mut s, &mut seal, "busy: too many new IDs from this address today\n");
             return;
@@ -822,6 +825,19 @@ mod tests {
         let (said, mine) = ask(std::net::SocketAddr::new(me, port));
         assert_eq!(said, mine.to_string());
         assert_eq!(ask(std::net::SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port)).0, "unknown");
+    }
+
+    /// A /48 of IPv6 holds many /64s, each with its day of new IDs: all of them together have
+    /// a day's allowance too.
+    #[test]
+    fn new_ids_count_per_site_too() {
+        let mut m = HashMap::new();
+        let ip = |n: u16| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, n, 0, 0, 0, 1));
+        let day = Duration::from_secs(24 * 3600);
+        let taken = (0..400u16)
+            .filter(|n| within(&mut m, key(ip(*n)), day, NEW_IDS_A_DAY) && site(ip(*n)).is_none_or(|s| within(&mut m, s, day, NEW_IDS_A_DAY_PER_SITE)))
+            .count();
+        assert_eq!(taken, NEW_IDS_A_DAY_PER_SITE as usize);
     }
 
     /// New IDs count against their address the moment their listen comes: lines that leave
