@@ -17,7 +17,7 @@ upgrade (`GET /relay` with `Upgrade: sshremote-relay`; the client's address in `
 
 | Line | Sent by | Answer |
 |---|---|---|
-| `listen ID TOKEN` | a computer, kept open | `ok`, or `taken` (another token owns the ID); later, per viewer, `from NONCE ADDRESS` (where the relay sees it from) and `call NONCE` |
+| `listen ID TOKEN` | a computer, kept open | `ok`, or `taken` (another token owns the ID); later, per viewer, `from NONCE ADDRESS` (where the relay sees it from) and `call NONCE`; the computer may write `no NONCE` on the line to turn that call away at once (its viewer hears `the computer did not answer`, and the call no longer holds one of the ID's places to wait) |
 | `accept ID NONCE` | the computer, on a new connection | `ok`, then the viewer's bytes |
 | `viewer ID` | a viewer | `ok`, then the computer's bytes; or `offline` |
 | `status ID` | anyone | `online` or `offline` |
@@ -42,9 +42,11 @@ a second. The two sides swap what they were told inside their sealed stream and 
 straight path once it works; the relay then carries nothing more for them. Open UDP on the
 port too (a relay without it still works, always in the middle).
 
-Limits per address (an IPv6 /64): open connections, lines a minute, calls to one ID a minute,
-new IDs a day; an ID is kept only once its computer has stayed a minute, and is released after
-180 days unseen. A pair with nothing either way for two minutes is closed.
+Limits per address (an IPv6 /64), and for all of an IPv6 /48 together: open connections, lines
+a minute, calls to one ID a minute and waiting at once, new IDs a day; an ID is kept only once
+its computer has stayed a minute, and is released after 180 days unseen. A pair with nothing
+either way for two minutes is closed. Addresses are taken as themselves on a relay listening on
+`[::]` (an IPv4 one, not as `::ffff:a.b.c.d`).
 
 ## Building
 
