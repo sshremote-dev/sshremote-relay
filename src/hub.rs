@@ -73,6 +73,9 @@ const CALLS_A_MINUTE: u32 = 300;
 const CALLS_FROM_ONE_A_MINUTE: u32 = 5;
 const CALLS_WAITING: usize = 16;
 const CALLS_WAITING_FROM_ONE: usize = 2;
+/// The same from all of an IPv6 /48 (its /64s are one site's).
+const CALLS_FROM_SITE_A_MINUTE: u32 = 15;
+const CALLS_WAITING_FROM_SITE: usize = 4;
 /// How long a call waits for its computer to answer (one that turns it away does not).
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// New IDs one address may begin to use a day (each listen for one counts); an ID is kept
@@ -191,8 +194,10 @@ pub struct Hub {
     /// holds the ID while it is not yet kept).
     agents: HashMap<String, Listening>,
     next: u64,
-    /// NONCE → the viewer waiting for that call to be answered.
+    /// NONCE → the viewer waiting for that call to be answered, and the ID it called (whose
+    /// computer alone may turn it away).
     calls: HashMap<String, mpsc::Sender<TcpStream>>,
+    declinable: HashMap<String, String>,
     /// Calls by ID in the current minute, and waiting now.
     calls_by_id: HashMap<String, (Instant, u32)>,
     calls_by_source: HashMap<(String, IpAddr), (Instant, u32)>,
@@ -280,6 +285,8 @@ const REFLECTS_A_SECOND: u32 = 20;
 pub fn reflect_answer(q: &[u8], from: std::net::SocketAddr) -> Option<Vec<u8>> {
     let rest = q.strip_prefix(REFLECT)?;
     let nonce: String = std::str::from_utf8(rest).ok()?.split_whitespace().next()?.chars().take(32).collect();
+    // An IPv4 one as itself, not as the dual-stack socket's ::ffff: form.
+    let from = std::net::SocketAddr::new(from.ip().to_canonical(), from.port());
     let a = format!("{}{nonce} {from}", String::from_utf8_lossy(REFLECT)).into_bytes();
     (a.len() <= q.len()).then_some(a)
 }
@@ -367,7 +374,9 @@ pub fn serve(listen: &str, store: Option<&str>, key_file: Option<&str>) -> Resul
         });
     }
     for s in listener.incoming().flatten() {
-        let Ok(peer) = s.peer_addr().map(|a| a.ip()) else { continue };
+        // As itself (a relay listening on [::] sees IPv4 ones as ::ffff:a.b.c.d): loopback known
+        // as such, limits counted by the right address.
+        let Ok(peer) = s.peer_addr().map(|a| a.ip().to_canonical()) else { continue };
         // Bytes are passed on as they come: a small write held for the last one's
         // acknowledgement waited for the far side's delayed ack (up to 200 ms on Windows).
         let _ = s.set_nodelay(true);
@@ -504,7 +513,7 @@ fn connection(hub: &Shared, mut s: TcpStream, peer: IpAddr) {
                 let _ = writeln!(s, "too many attempts; wait a minute");
                 return;
             }
-            let at = s.peer_addr().ok().filter(|a| !a.ip().is_loopback());
+            let at = s.peer_addr().ok().map(|a| std::net::SocketAddr::new(a.ip().to_canonical(), a.port())).filter(|a| !a.ip().is_loopback());
             let _ = writeln!(s, "{}", at.map_or_else(|| "unknown".to_string(), |a| a.to_string()));
             // At most that long in all, whatever the computer sends meanwhile.
             let until = Instant::now() + SEEN_HELD;
@@ -553,7 +562,7 @@ fn connection(hub: &Shared, mut s: TcpStream, peer: IpAddr) {
                 && valid_id(id)
                 && (16..=128).contains(&token.len())
             {
-                listen(hub, s, id, token, ip, Some(out));
+                listen(hub, s, id, token, ip, Some(crate::link::Sealed { out, inn }));
             }
         }
         _ => {}
@@ -596,7 +605,11 @@ fn say(s: &mut TcpStream, seal: &mut Option<crate::link::Way>, text: &str) -> io
 /// An agent's line: calls passed on, pings, and the line given up when it goes quiet or a
 /// newer line for the same ID replaces it. An ID nobody held becomes this token's once its
 /// agent has stayed a minute, a few new ones an address a day.
-fn listen(hub: &Shared, mut s: TcpStream, id: &str, token: &str, ip: IpAddr, mut seal: Option<crate::link::Way>) {
+fn listen(hub: &Shared, mut s: TcpStream, id: &str, token: &str, ip: IpAddr, sealed: Option<crate::link::Sealed>) {
+    let (mut seal, mut inn) = match sealed {
+        Some(crate::link::Sealed { out, inn }) => (Some(out), Some(inn)),
+        None => (None, None),
+    };
     let (tx, rx) = mpsc::channel::<(String, IpAddr)>();
     let (number, mut kept) = {
         let mut h = lock(hub);
@@ -624,7 +637,9 @@ fn listen(hub: &Shared, mut s: TcpStream, id: &str, token: &str, ip: IpAddr, mut
     if say(&mut s, &mut seal, "ok\n").is_ok() && s.set_read_timeout(Some(Duration::from_millis(200))).is_ok() {
         let mut heard = Instant::now();
         let mut pinged = Instant::now();
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 256];
+        // What the computer says on its line, sealed or not, and its words so far.
+        let (mut raw, mut words) = (Vec::new(), Vec::new());
         'line: loop {
             // Kept (or seen again) after a minute, then every hour while it stays.
             if since.elapsed() > SETTLE && kept.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
@@ -657,7 +672,36 @@ fn listen(hub: &Shared, mut s: TcpStream, id: &str, token: &str, ip: IpAddr, mut
             }
             match s.read(&mut buf) {
                 Ok(0) => break,
-                Ok(_) => heard = Instant::now(),
+                Ok(n) => {
+                    heard = Instant::now();
+                    raw.extend_from_slice(&buf[..n]);
+                    match inn.as_mut() {
+                        Some(w) => loop {
+                            match w.open(&mut raw) {
+                                Ok(Some(part)) => words.extend_from_slice(&part),
+                                Ok(None) => break,
+                                Err(()) => break 'line,
+                            }
+                        },
+                        None => words.append(&mut raw),
+                    }
+                    if raw.len() > 4096 || words.len() > 4096 {
+                        break;
+                    }
+                    // `no NONCE`: the computer turns that call away (from a place it holds off, or
+                    // past the calls it takes at once): its caller hears so now, and the call no
+                    // longer holds one of the ID's few places to wait.
+                    while let Some(at) = words.iter().position(|c| *c == b'\n') {
+                        let l: Vec<u8> = words.drain(..=at).collect();
+                        if let Some(nonce) = std::str::from_utf8(&l).ok().and_then(|l| l.trim().strip_prefix("no ")) {
+                            let mut h = lock(hub);
+                            if h.declinable.get(nonce).is_some_and(|owner| owner == id) {
+                                h.declinable.remove(nonce);
+                                h.calls.remove(nonce);
+                            }
+                        }
+                    }
+                }
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                     if heard.elapsed() > Duration::from_secs(75) {
                         break;
@@ -683,16 +727,21 @@ fn viewer(hub: &Shared, mut s: TcpStream, id: &str, ip: IpAddr) {
     let nonce = hex(&random(16));
     let (tx, rx) = mpsc::channel();
     let from_one = (id.to_string(), key(ip));
+    let from_site = site(ip).map(|s| (id.to_string(), s));
     {
         let mut h = lock(hub);
         let waiting = h.waiting_by_id.get(id).copied().unwrap_or(0);
         let waiting_here = h.waiting_by_source.get(&from_one).copied().unwrap_or(0);
-        // A few calls a minute from any one address, so one cannot keep the owner out alone.
+        let waiting_site = from_site.as_ref().and_then(|k| h.waiting_by_source.get(k).copied()).unwrap_or(0);
+        // A few calls a minute from any one address (and site), so one cannot keep the owner out
+        // alone.
         let minute = Duration::from_secs(60);
         if h.calls.len() >= 10_000
             || waiting >= CALLS_WAITING
             || waiting_here >= CALLS_WAITING_FROM_ONE
+            || waiting_site >= CALLS_WAITING_FROM_SITE
             || !within(&mut h.calls_by_source, (id.to_string(), key(ip)), minute, CALLS_FROM_ONE_A_MINUTE)
+            || from_site.clone().is_some_and(|k| !within(&mut h.calls_by_source, k, minute, CALLS_FROM_SITE_A_MINUTE))
             || !within(&mut h.calls_by_id, id.to_string(), minute, CALLS_A_MINUTE)
         {
             drop(h);
@@ -700,17 +749,29 @@ fn viewer(hub: &Shared, mut s: TcpStream, id: &str, ip: IpAddr) {
             return;
         }
         h.calls.insert(nonce.clone(), tx);
+        h.declinable.insert(nonce.clone(), id.to_string());
         *h.waiting_by_id.entry(id.to_string()).or_insert(0) += 1;
-        *h.waiting_by_source.entry(from_one.clone()).or_insert(0) += 1;
+        for k in std::iter::once(from_one.clone()).chain(from_site.clone()) {
+            *h.waiting_by_source.entry(k).or_insert(0) += 1;
+        }
     }
     let answered = if agent.send((nonce.clone(), ip)).is_ok() { rx.recv_timeout(ANSWER_WAIT).ok() } else { None };
     {
         let mut h = lock(hub);
         h.calls.remove(&nonce);
+        h.declinable.remove(&nonce);
         if let Some(n) = h.waiting_by_id.get_mut(id) {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 h.waiting_by_id.remove(id);
+            }
+        }
+        if let Some(k) = &from_site
+            && let Some(n) = h.waiting_by_source.get_mut(k)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                h.waiting_by_source.remove(k);
             }
         }
         if let Some(n) = h.waiting_by_source.get_mut(&from_one) {
@@ -975,13 +1036,23 @@ mod tests {
         assert_eq!(next(&mut raw), "ok\n");
         assert!(online(id, &addr).unwrap());
         let a3 = addr.clone();
-        thread::spawn(move || {
+        let viewer = thread::spawn(move || {
             let mut v = TcpStream::connect(&a3).unwrap();
+            v.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             writeln!(v, "viewer {id}").unwrap();
-            let _ = line(&mut v);
+            let asked = Instant::now();
+            (line(&mut v).unwrap_or_default(), asked.elapsed())
         });
         let call = next(&mut raw);
         assert!(call.starts_with("from ") && call.contains("\ncall "), "{call}");
+        // Turned away by the computer, on its sealed line: the viewer hears so at once, not
+        // after the ten seconds a call waits for an answer.
+        let nonce = call.rsplit("call ").next().unwrap().trim().to_string();
+        agent.write_all(&seal.out.seal(b"no 00000000000000000000000000000000\n")).unwrap();
+        agent.write_all(&seal.out.seal(format!("no {nonce}\n").as_bytes())).unwrap();
+        let (said, took) = viewer.join().unwrap();
+        assert_eq!(said, "the computer did not answer");
+        assert!(took < Duration::from_secs(3), "{took:?}");
         // Nothing of it in the clear on the wire: what came was all sealed.
         let _ = std::fs::remove_file(&key);
     }
